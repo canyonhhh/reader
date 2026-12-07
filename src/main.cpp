@@ -622,9 +622,13 @@ void enterDeepSleep(bool fromTimeout = false) {
   Storage.prepareForDeepSleep();
   LOG_DBG("MAIN", "Entering deep sleep");
 
+#if FREEINK_DEVICE_X4
   if (trmnlSleepSec > 0) {
     powerManager.startTimerDeepSleep(gpio, trmnlSleepSec, /*parkSdBus=*/true);
   }
+#else
+  (void)trmnlSleepSec;
+#endif
   powerManager.startDeepSleep(gpio, wakeOnHeldButton);
 }
 
@@ -669,6 +673,9 @@ void setupDisplayAndFonts(bool seamless = false) {
 }
 
 void setup() {
+#if FREEINK_DEVICE_X4
+  HalPowerManager::preloadPowerLatch();
+#endif
   BoardConfig::holdPowerRails();
 
   // Timer wakeups for TRMNL cover polling bypass SD, fonts, themes, and full boot.

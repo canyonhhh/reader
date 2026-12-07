@@ -81,6 +81,10 @@ class HalDisplay {
   void deepSleep();
   // Power the panel down between frames, keeping its image; the next paint wakes it.
   void controllerIdle();
+#if FREEINK_DEVICE_X4
+  // Optional slice hook for long BUSY waits (~0.3-2 s per refresh), e.g. light sleep.
+  void setBusyWaitSliceHook(bool (*sliceHook)(int8_t busyPin, uint8_t busyLevel));
+#endif
 
   // Access to frame buffer
   uint8_t* getFrameBuffer() const;

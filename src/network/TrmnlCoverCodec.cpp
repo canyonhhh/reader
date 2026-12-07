@@ -1,32 +1,14 @@
 #include "TrmnlCoverCodec.h"
 
-#include <InflateStream.h>
-
 #include <algorithm>
-#include <cctype>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 
 namespace trmnl {
 namespace {
 
-bool equalsIgnoreCase(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); ++i) {
-    if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool containsIgnoreCase(std::string_view haystack, std::string_view needle) {
-  if (needle.empty() || needle.size() > haystack.size()) return false;
-  for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
-    if (equalsIgnoreCase(haystack.substr(i, needle.size()), needle)) return true;
-  }
-  return false;
-}
+constexpr uint32_t MAX_BMP_DATA_OFFSET = 4096;
 
 uint16_t readLe16(const uint8_t* p) {
   uint16_t v = 0;
@@ -46,185 +28,230 @@ int32_t readLeS32(const uint8_t* p) {
   return v;
 }
 
-void invertBuffer(uint8_t* buf, size_t len) {
-  for (size_t i = 0; i < len; ++i) {
-    buf[i] = static_cast<uint8_t>(~buf[i]);
-  }
-}
-
-bool hasZlibHeader(const uint8_t* data, size_t len) {
-  if (len < 2) return false;
-  const uint8_t cmf = data[0];
-  const uint8_t flg = data[1];
-  if ((cmf & 0x0Fu) != 8u) return false;
-  if ((cmf >> 4) > 7u) return false;
-  return (((static_cast<uint16_t>(cmf) << 8) | flg) % 31u) == 0u;
-}
-
-bool decodeBmp1Bit(const uint8_t* wire, size_t wireLen, bool invertOutput, uint8_t* frameBuffer) {
-  // Minimum 14-byte BITMAPFILEHEADER + 40-byte BITMAPINFOHEADER.
-  if (wireLen < 54 || wire[0] != 'B' || wire[1] != 'M') return false;
-
-  const uint32_t dataOffset = readLe32(wire + 10);
-  const uint32_t dibSize = readLe32(wire + 14);
-  if (dibSize < 40 || static_cast<size_t>(14u) + dibSize > wireLen) return false;
-
-  const int32_t width = readLeS32(wire + 18);
-  const int32_t rawHeight = readLeS32(wire + 22);
-  const uint16_t planes = readLe16(wire + 26);
-  const uint16_t bpp = readLe16(wire + 28);
-  const uint32_t compression = readLe32(wire + 30);
-
-  const bool topDown = rawHeight < 0;
-  const int32_t height = topDown ? -rawHeight : rawHeight;
-  // Landscape matches the panel; portrait (480x800, like /sleep.bmp) is rotated like GfxRenderer::Portrait.
-  const bool portrait = width == FRAME_HEIGHT && height == FRAME_WIDTH;
-  const bool landscape = width == FRAME_WIDTH && height == FRAME_HEIGHT;
-  if ((!portrait && !landscape) || planes != 1 || bpp != 1 || compression != 0) {
-    return false;
-  }
-
-  // BMP scanlines are padded to 4-byte boundaries.
-  const size_t rowBytes = static_cast<size_t>(width) / 8u;
-  const size_t rowStride = ((rowBytes + 3u) / 4u) * 4u;
-  if (dataOffset > wireLen || wireLen - dataOffset < rowStride * static_cast<size_t>(height)) {
-    return false;
-  }
-
-  // Inspect the 2-entry BGRA palette when present so bit=1 maps to white (EInkDisplay polarity).
-  bool bitOneIsBlack = false;
-  const size_t paletteOffset = static_cast<size_t>(14u) + dibSize;
-  if (dataOffset >= paletteOffset + 8u) {
-    const uint8_t* c0 = wire + paletteOffset;
-    const uint8_t* c1 = wire + paletteOffset + 4u;
-    const uint32_t luma0 = static_cast<uint32_t>(c0[0]) + c0[1] + c0[2];
-    const uint32_t luma1 = static_cast<uint32_t>(c1[0]) + c1[1] + c1[2];
-    bitOneIsBlack = luma0 > luma1;
-  }
-  const bool flipBits = bitOneIsBlack != invertOutput;
-
-  const uint8_t* pixels = wire + dataOffset;
-  if (portrait) {
-    // Portrait logical (lx, ly) lands on panel pixel (px = ly, py = FRAME_HEIGHT - 1 - lx).
-    for (uint16_t py = 0; py < FRAME_HEIGHT; ++py) {
-      const uint16_t lx = static_cast<uint16_t>(FRAME_HEIGHT - 1u - py);
-      const uint8_t srcMask = static_cast<uint8_t>(0x80u >> (lx & 7u));
-      const size_t srcCol = lx >> 3;
-      uint8_t* dst = frameBuffer + static_cast<size_t>(py) * FRAME_ROW_BYTES;
-      for (uint16_t xb = 0; xb < FRAME_ROW_BYTES; ++xb) {
-        uint8_t out = 0;
-        for (uint8_t bit = 0; bit < 8; ++bit) {
-          const uint16_t ly = static_cast<uint16_t>(xb * 8u + bit);
-          const uint16_t srcRow = topDown ? ly : static_cast<uint16_t>(FRAME_WIDTH - 1u - ly);
-          if (pixels[static_cast<size_t>(srcRow) * rowStride + srcCol] & srcMask) out |= static_cast<uint8_t>(0x80u >> bit);
-        }
-        dst[xb] = flipBits ? static_cast<uint8_t>(~out) : out;
-      }
-    }
-    return true;
-  }
-
-  for (uint16_t y = 0; y < FRAME_HEIGHT; ++y) {
-    const uint16_t srcRow = topDown ? y : static_cast<uint16_t>(FRAME_HEIGHT - 1u - y);
-    const uint8_t* src = pixels + static_cast<size_t>(srcRow) * rowStride;
-    uint8_t* dst = frameBuffer + static_cast<size_t>(y) * FRAME_ROW_BYTES;
-    if (flipBits) {
-      for (uint16_t x = 0; x < FRAME_ROW_BYTES; ++x) {
-        dst[x] = static_cast<uint8_t>(~src[x]);
-      }
-    } else {
-      std::memcpy(dst, src, FRAME_ROW_BYTES);
-    }
-  }
-  return true;
-}
-
-bool inflateToFrame(const uint8_t* wire, size_t wireLen, bool zlibWrapped, bool invertOutput, uint8_t* frameBuffer) {
-  InflateStream inflate;
-  // One-shot mode resolves back-references directly inside the 48 KB framebuffer (no 32 KB window).
-  if (!inflate.init(false)) return false;
-  if (zlibWrapped) inflate.setZlibWrapped();
-  inflate.setSource(wire, wireLen);
-  if (!inflate.read(frameBuffer, FRAME_BYTES)) return false;
-  if (invertOutput) invertBuffer(frameBuffer, FRAME_BYTES);
-  return true;
-}
-
 }  // namespace
 
-FrameEncoding parseFrameEncoding(std::string_view contentEncoding, std::string_view contentType) {
-  if (containsIgnoreCase(contentEncoding, "deflate")) return FrameEncoding::Deflate;
-  if (containsIgnoreCase(contentEncoding, "zlib")) return FrameEncoding::Zlib;
-  if (containsIgnoreCase(contentType, "image/bmp") || containsIgnoreCase(contentType, "image/x-ms-bmp")) {
-    return FrameEncoding::Bmp;
-  }
-  if (containsIgnoreCase(contentType, "+zlib")) return FrameEncoding::Zlib;
-  if (containsIgnoreCase(contentType, "+deflate")) return FrameEncoding::Deflate;
-  return FrameEncoding::Auto;
+void CoverStreamDecoder::reset() {
+  frameBuffer_ = nullptr;
+  invertOutput_ = false;
+  state_ = State::Idle;
+  pos_ = 0;
+  streamOffset_ = 0;
+  dataOffset_ = 0;
+  paletteOffset_ = 0;
+  height_ = 0;
+  rowStride_ = 0;
+  rowIdx_ = 0;
+  topDown_ = false;
+  portrait_ = false;
+  flipBits_ = false;
 }
 
-bool decodeCoverFrame(const uint8_t* wire, size_t wireLen, FrameEncoding encoding, bool invertOutput,
-                      uint8_t* frameBuffer, size_t frameBufferSize) {
-  if (!wire || wireLen == 0 || !frameBuffer || frameBufferSize < FRAME_BYTES) return false;
-
-  switch (encoding) {
-    case FrameEncoding::Bmp:
-      return decodeBmp1Bit(wire, wireLen, invertOutput, frameBuffer);
-
-    case FrameEncoding::Raw:
-      if (wireLen != FRAME_BYTES) return false;
-      std::memcpy(frameBuffer, wire, FRAME_BYTES);
-      if (invertOutput) invertBuffer(frameBuffer, FRAME_BYTES);
-      return true;
-
-    case FrameEncoding::Zlib:
-      return inflateToFrame(wire, wireLen, true, invertOutput, frameBuffer);
-
-    case FrameEncoding::Deflate:
-      // HTTP "Content-Encoding: deflate" is RFC 1950 zlib in standard servers, though some
-      // custom endpoints emit raw RFC 1951 deflate; try zlib first when the header matches.
-      if (hasZlibHeader(wire, wireLen) && inflateToFrame(wire, wireLen, true, invertOutput, frameBuffer)) {
-        return true;
-      }
-      return inflateToFrame(wire, wireLen, false, invertOutput, frameBuffer);
-
-    case FrameEncoding::Auto:
-    default:
-      if (wireLen >= 54 && wire[0] == 'B' && wire[1] == 'M') {
-        return decodeBmp1Bit(wire, wireLen, invertOutput, frameBuffer);
-      }
-      if (wireLen == FRAME_BYTES) {
-        std::memcpy(frameBuffer, wire, FRAME_BYTES);
-        if (invertOutput) invertBuffer(frameBuffer, FRAME_BYTES);
-        return true;
-      }
-      if (hasZlibHeader(wire, wireLen) && inflateToFrame(wire, wireLen, true, invertOutput, frameBuffer)) {
-        return true;
-      }
-      return inflateToFrame(wire, wireLen, false, invertOutput, frameBuffer);
-  }
+bool CoverStreamDecoder::fail() {
+  state_ = State::Error;
+  return false;
 }
 
-bool parseSleepSeconds(std::string_view value, uint32_t& outSeconds) {
-  while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
-    value.remove_prefix(1);
+bool CoverStreamDecoder::begin(uint8_t* frameBuffer, size_t frameBufferSize, bool invertOutput) {
+  reset();
+  if (!frameBuffer || frameBufferSize < FRAME_BYTES) {
+    state_ = State::Error;
+    return false;
   }
-  while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) {
-    value.remove_suffix(1);
-  }
-  if (value.empty()) return false;
+  frameBuffer_ = frameBuffer;
+  invertOutput_ = invertOutput;
+  state_ = State::Header;
+  return true;
+}
 
-  uint64_t acc = 0;
-  for (const char ch : value) {
-    if (ch < '0' || ch > '9') return false;
-    acc = acc * 10u + static_cast<uint64_t>(ch - '0');
-    if (acc > UINT32_MAX) {
-      outSeconds = UINT32_MAX;
-      return true;
+bool CoverStreamDecoder::parseHeader() {
+  if (buf_[0] != 'B' || buf_[1] != 'M') return false;
+
+  const uint32_t dataOffset = readLe32(buf_ + 10u);
+  const uint32_t dibSize = readLe32(buf_ + 14u);
+  if (dibSize < 40u || dibSize > MAX_BMP_DATA_OFFSET || dataOffset < 14u + dibSize ||
+      dataOffset > MAX_BMP_DATA_OFFSET) {
+    return false;
+  }
+
+  const int32_t width = readLeS32(buf_ + 18u);
+  const int32_t rawHeight = readLeS32(buf_ + 22u);
+  const uint16_t planes = readLe16(buf_ + 26u);
+  const uint16_t bpp = readLe16(buf_ + 28u);
+  const uint32_t compression = readLe32(buf_ + 30u);
+
+  if (rawHeight == 0 || rawHeight == INT32_MIN) return false;
+  const bool topDown = rawHeight < 0;
+  const int32_t height = topDown ? -rawHeight : rawHeight;
+  const bool portrait = (width == FRAME_HEIGHT && height == FRAME_WIDTH);
+  const bool landscape = (width == FRAME_WIDTH && height == FRAME_HEIGHT);
+  if ((!portrait && !landscape) || planes != 1u || bpp != 1u || compression != 0u) {
+    return false;
+  }
+
+  const size_t rowBytes = static_cast<size_t>(width) / 8u;
+  const size_t rowStride = ((rowBytes + 3u) / 4u) * 4u;
+  if (rowStride > sizeof(buf_)) return false;
+
+  height_ = static_cast<uint16_t>(height);
+  rowStride_ = static_cast<uint16_t>(rowStride);
+  topDown_ = topDown;
+  portrait_ = portrait;
+  dataOffset_ = dataOffset;
+  paletteOffset_ = 14u + dibSize;
+  flipBits_ = invertOutput_;
+  rowIdx_ = 0;
+
+  if (portrait_) {
+    std::memset(frameBuffer_, 0x00, FRAME_BYTES);
+  }
+  return true;
+}
+
+void CoverStreamDecoder::emitRow() {
+  if (!portrait_) {
+    const uint16_t dstRow = topDown_ ? rowIdx_ : static_cast<uint16_t>(FRAME_HEIGHT - 1u - rowIdx_);
+    uint8_t* dst = frameBuffer_ + static_cast<size_t>(dstRow) * FRAME_ROW_BYTES;
+    if (flipBits_) {
+      for (uint16_t x = 0; x < FRAME_ROW_BYTES; ++x) {
+        dst[x] = static_cast<uint8_t>(~buf_[x]);
+      }
+    } else {
+      std::memcpy(dst, buf_, FRAME_ROW_BYTES);
+    }
+    return;
+  }
+
+  // Portrait logical (lx, ly) lands on panel pixel (px = ly, py = FRAME_HEIGHT - 1 - lx).
+  const uint16_t ly = topDown_ ? rowIdx_ : static_cast<uint16_t>(FRAME_WIDTH - 1u - rowIdx_);
+  const uint16_t dstCol = ly >> 3;
+  const uint8_t dstMask = static_cast<uint8_t>(0x80u >> (ly & 7u));
+  for (uint16_t lx = 0; lx < FRAME_HEIGHT; ++lx) {
+    const bool bitSet = (buf_[lx >> 3] & static_cast<uint8_t>(0x80u >> (lx & 7u))) != 0u;
+    if (bitSet != flipBits_) {
+      const uint16_t py = static_cast<uint16_t>(FRAME_HEIGHT - 1u - lx);
+      frameBuffer_[static_cast<size_t>(py) * FRAME_ROW_BYTES + dstCol] |= dstMask;
     }
   }
-  outSeconds = static_cast<uint32_t>(acc);
+}
+
+bool CoverStreamDecoder::feed(const uint8_t* data, size_t len) {
+  if (len == 0) return state_ != State::Error && state_ != State::Idle;
+  if (!data) return fail();
+
+  size_t pos = 0;
+  while (pos < len) {
+    switch (state_) {
+      case State::Idle:
+      case State::Error:
+        return false;
+
+      case State::Header: {
+        const size_t take = std::min<size_t>(len - pos, 54u - pos_);
+        std::memcpy(buf_ + pos_, data + pos, take);
+        pos_ += take;
+        streamOffset_ += static_cast<uint32_t>(take);
+        pos += take;
+        if (pos_ >= 2u && (buf_[0] != 'B' || buf_[1] != 'M')) return fail();
+        if (pos_ == 54u) {
+          if (!parseHeader()) return fail();
+          pos_ = 0;
+          if (streamOffset_ < paletteOffset_) {
+            state_ = State::SkipToPalette;
+          } else if (dataOffset_ >= paletteOffset_ + 8u) {
+            state_ = State::Palette;
+          } else if (streamOffset_ < dataOffset_) {
+            state_ = State::SkipToPixels;
+          } else {
+            state_ = State::Rows;
+          }
+        }
+        break;
+      }
+
+      case State::SkipToPalette: {
+        const size_t skip = std::min<size_t>(len - pos, paletteOffset_ - streamOffset_);
+        streamOffset_ += static_cast<uint32_t>(skip);
+        pos += skip;
+        if (streamOffset_ == paletteOffset_) {
+          pos_ = 0;
+          state_ = (dataOffset_ >= paletteOffset_ + 8u)
+                       ? State::Palette
+                       : (streamOffset_ < dataOffset_ ? State::SkipToPixels : State::Rows);
+        }
+        break;
+      }
+
+      case State::Palette: {
+        const size_t take = std::min<size_t>(len - pos, 8u - pos_);
+        std::memcpy(buf_ + pos_, data + pos, take);
+        pos_ += take;
+        streamOffset_ += static_cast<uint32_t>(take);
+        pos += take;
+        if (pos_ == 8u) {
+          const uint32_t luma0 = static_cast<uint32_t>(buf_[0]) + buf_[1] + buf_[2];
+          const uint32_t luma1 = static_cast<uint32_t>(buf_[4]) + buf_[5] + buf_[6];
+          const bool bitOneIsBlack = luma0 > luma1;
+          flipBits_ = (bitOneIsBlack != invertOutput_);
+          pos_ = 0;
+          state_ = streamOffset_ < dataOffset_ ? State::SkipToPixels : State::Rows;
+        }
+        break;
+      }
+
+      case State::SkipToPixels: {
+        const size_t skip = std::min<size_t>(len - pos, dataOffset_ - streamOffset_);
+        streamOffset_ += static_cast<uint32_t>(skip);
+        pos += skip;
+        if (streamOffset_ == dataOffset_) {
+          pos_ = 0;
+          state_ = State::Rows;
+        }
+        break;
+      }
+
+      case State::Rows: {
+        const size_t take = std::min<size_t>(len - pos, static_cast<size_t>(rowStride_) - pos_);
+        std::memcpy(buf_ + pos_, data + pos, take);
+        pos_ += take;
+        pos += take;
+        if (pos_ == rowStride_) {
+          emitRow();
+          pos_ = 0;
+          ++rowIdx_;
+          if (rowIdx_ == height_) {
+            state_ = State::Done;
+            return true;
+          }
+        }
+        break;
+      }
+
+      case State::Done:
+        return true;
+    }
+  }
   return true;
+}
+
+bool CoverStreamDecoder::finish() const { return state_ == State::Done; }
+
+size_t buildEndpointUrl(char* out, size_t outSize, const char* baseUrl, const char* endpoint) {
+  if (!out || outSize == 0 || !baseUrl || baseUrl[0] == '\0' || !endpoint) return 0;
+
+  size_t baseLen = std::strlen(baseUrl);
+  while (baseLen > 0 && baseUrl[baseLen - 1u] == '/') {
+    --baseLen;
+  }
+  const size_t epLen = std::strlen(endpoint);
+  if (baseLen == 0 || baseLen + epLen + 1u > outSize) {
+    out[0] = '\0';
+    return 0;
+  }
+
+  std::memcpy(out, baseUrl, baseLen);
+  std::memcpy(out + baseLen, endpoint, epLen);
+  out[baseLen + epLen] = '\0';
+  return baseLen + epLen;
 }
 
 uint32_t clampSleepSeconds(uint32_t requested, uint32_t minSec, uint32_t maxSec) {
@@ -250,15 +277,43 @@ int8_t txPowerQuarterDbmForRssi(int8_t lastRssi, uint8_t consecutiveFailures) {
   return 0;                        // default maximum TX power
 }
 
+bool bytesToLowerHex(const uint8_t* bytes, size_t len, char* out, size_t outSize) {
+  if (!out || outSize < len * 2u + 1u || (len > 0 && !bytes)) return false;
+  static constexpr char HEX[] = "0123456789abcdef";
+  for (size_t i = 0; i < len; ++i) {
+    out[i * 2u] = HEX[bytes[i] >> 4];
+    out[i * 2u + 1u] = HEX[bytes[i] & 0x0Fu];
+  }
+  out[len * 2u] = '\0';
+  return true;
+}
+
+bool canUsePrecomputedPsk(uint8_t espAuthMode) {
+  // Matches ESP-IDF wifi_auth_mode_t: WPA_PSK (2), WPA2_PSK (3), WPA_WPA2_PSK (4).
+  // Excludes WPA3_PSK (6) and WPA2_WPA3_PSK (7), where SAE expects an ASCII passphrase.
+  return espAuthMode == 2u || espAuthMode == 3u || espAuthMode == 4u;
+}
+
+bool shouldUseFullRefresh(uint16_t displayUpdateCount, uint8_t fullRefreshEvery) {
+  if (fullRefreshEvery == 0) return false;
+  if (fullRefreshEvery == 1) return true;
+  return (displayUpdateCount % fullRefreshEvery) == 0;
+}
+
 size_t buildTelemetryUrl(char* out, size_t outSize, const char* baseUrl, const TelemetrySample& sample) {
   if (!out || outSize == 0 || !baseUrl || baseUrl[0] == '\0') return 0;
   const char sep = std::strchr(baseUrl, '?') ? '&' : '?';
-  const int written = std::snprintf(out, outSize, "%s%cmv=%u&pct=%u&rssi=%d&wake_ms=%u&wakes=%lu&fail=%u", baseUrl, sep,
-                                    static_cast<unsigned>(sample.batteryMv),
-                                    static_cast<unsigned>(sample.batteryPercent), static_cast<int>(sample.rssi),
-                                    static_cast<unsigned>(sample.lastWakeMs),
-                                    static_cast<unsigned long>(sample.wakeCount),
-                                    static_cast<unsigned>(sample.consecutiveFailures));
+  const int written = std::snprintf(
+      out, outSize,
+      "%s%cmv=%u&pct=%u&rssi=%d&wake_ms=%u&wifi_ms=%u&http_ms=%u&disp_ms=%u"
+      "&wakes=%lu&fail=%u&auth=%u&fast=%u&psk=%u&ls=%u&awake_ms=%lu&sleep_s=%lu",
+      baseUrl, sep, static_cast<unsigned>(sample.batteryMv), static_cast<unsigned>(sample.batteryPercent),
+      static_cast<int>(sample.rssi), static_cast<unsigned>(sample.lastWakeMs), static_cast<unsigned>(sample.lastWifiMs),
+      static_cast<unsigned>(sample.lastHttpMs), static_cast<unsigned>(sample.lastDispMs),
+      static_cast<unsigned long>(sample.wakeCount), static_cast<unsigned>(sample.consecutiveFailures),
+      static_cast<unsigned>(sample.authMode), static_cast<unsigned>(sample.wifiFast),
+      static_cast<unsigned>(sample.usedPsk), static_cast<unsigned>(sample.lightSleepSlices),
+      static_cast<unsigned long>(sample.totalAwakeMs), static_cast<unsigned long>(sample.totalSleepSec));
   if (written < 0 || static_cast<size_t>(written) >= outSize) {
     out[0] = '\0';
     return 0;

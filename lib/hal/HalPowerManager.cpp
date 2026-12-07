@@ -28,6 +28,128 @@ HalPowerManager powerManager;  // Singleton instance
 // X4 Pro display chip select.
 static constexpr gpio_num_t XTEINK_C3_GPIO13 = GPIO_NUM_13;
 
+#if FREEINK_DEVICE_X4
+namespace {
+
+// Drive a pin to `level` and latch its deep-sleep hold without ever releasing an
+// existing hold onto ESP32-C3's post-sleep reset GPIO_OUT=0 state (which would
+// pulse active-low pins like EPD_RST, SD_CS, or the battery latch LOW).
+void holdPinGlitchFree(const int8_t pin, const uint8_t level) {
+  if (pin < 0) return;
+  const auto g = static_cast<gpio_num_t>(pin);
+  gpio_set_level(g, level);
+  gpio_set_direction(g, GPIO_MODE_OUTPUT);
+  gpio_hold_dis(g);
+  gpio_set_level(g, level);
+  gpio_hold_en(g);
+}
+
+}  // namespace
+
+void HalPowerManager::preloadPowerLatch() {
+  for (const int8_t pin : {BoardConfig::ACTIVE.power.latch0, BoardConfig::ACTIVE.power.latch1}) {
+    if (pin < 0 || BoardConfig::latchConflictsWithBus(pin)) continue;
+    const auto g = static_cast<gpio_num_t>(pin);
+    gpio_set_level(g, 1);
+    gpio_set_direction(g, GPIO_MODE_OUTPUT);
+  }
+}
+
+HalPowerManager::TemporaryCpuFreq::TemporaryCpuFreq(const uint32_t targetMhz) {
+  origMhz = getCpuFrequencyMhz();
+  if (targetMhz > 0 && origMhz > targetMhz && setCpuFrequencyMhz(targetMhz)) {
+    changed = true;
+  }
+}
+
+HalPowerManager::TemporaryCpuFreq::~TemporaryCpuFreq() {
+  if (changed && origMhz > 0) {
+    setCpuFrequencyMhz(origMhz);
+  }
+}
+
+bool HalPowerManager::lightSleepUntilPinInactive(const int8_t busyPin, const uint8_t busyLevel,
+                                                 const uint64_t timeoutUs, bool* slept) {
+  if (slept != nullptr) {
+    *slept = false;
+  }
+  if (busyPin < 0) {
+    return false;
+  }
+
+  const auto& board = BoardConfig::ACTIVE;
+  const int8_t pwrPin = board.input.power;
+  const int pwrActiveLevel = board.input.powerActiveHigh ? HIGH : LOW;
+  if (pwrPin >= 0) {
+    pinMode(pwrPin, board.input.powerActiveHigh ? INPUT_PULLDOWN : INPUT_PULLUP);
+    if (digitalRead(pwrPin) == pwrActiveLevel) {
+      return false;
+    }
+  }
+  if (digitalRead(busyPin) != busyLevel) {
+    return true;
+  }
+
+  // ESP32-C3 startup enables hardware GPIO sleep-switching (SLP_SEL=1, floating) on
+  // all pins. Keep power latches and active display outputs driven across light sleep
+  // so the battery MOSFET latch (e.g. X4 GPIO13) and EPD_RST never float mid-refresh.
+  const int8_t keepPins[] = {
+      board.power.latch0, board.power.latch1,        board.display.rst,  board.display.cs,
+      board.display.dc,   board.display.powerEnable, board.display.sclk, board.display.mosi,
+  };
+  bool kept[sizeof(keepPins)] = {};
+  for (size_t i = 0; i < sizeof(keepPins); ++i) {
+    const int8_t pin = keepPins[i];
+    if (pin < 0 || pin == busyPin || pin == pwrPin) continue;
+    if ((i == 0 || i == 1) && BoardConfig::latchConflictsWithBus(pin)) continue;
+    bool duplicate = false;
+    for (size_t j = 0; j < i; ++j) {
+      if (kept[j] && keepPins[j] == pin) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) continue;
+    gpio_sleep_sel_dis(static_cast<gpio_num_t>(pin));
+    kept[i] = true;
+  }
+
+  const auto busyGpio = static_cast<gpio_num_t>(busyPin);
+  gpio_wakeup_enable(busyGpio, busyLevel == HIGH ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
+  if (pwrPin >= 0) {
+    gpio_wakeup_enable(static_cast<gpio_num_t>(pwrPin),
+                       board.input.powerActiveHigh ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL);
+  }
+  esp_sleep_enable_gpio_wakeup();
+  esp_sleep_enable_timer_wakeup(timeoutUs);
+
+  const esp_err_t sleepErr = esp_light_sleep_start();
+
+  gpio_wakeup_disable(busyGpio);
+  gpio_set_intr_type(busyGpio, GPIO_INTR_DISABLE);
+  if (pwrPin >= 0) {
+    const auto pwrGpio = static_cast<gpio_num_t>(pwrPin);
+    gpio_wakeup_disable(pwrGpio);
+    gpio_set_intr_type(pwrGpio, GPIO_INTR_DISABLE);
+  }
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+
+  for (size_t i = 0; i < sizeof(keepPins); ++i) {
+    if (kept[i]) {
+      gpio_sleep_sel_en(static_cast<gpio_num_t>(keepPins[i]));
+    }
+  }
+
+  if (sleepErr == ESP_OK) {
+    if (slept != nullptr) {
+      *slept = true;
+    }
+    return true;
+  }
+  return false;
+}
+#endif  // FREEINK_DEVICE_X4
+
 void HalPowerManager::begin() {
   if (BoardConfig::ACTIVE.batteryAdc >= 0) {
     pinMode(BoardConfig::ACTIVE.batteryAdc, INPUT);
@@ -161,11 +283,8 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton)
   freeink::PowerManager::deepSleepUntilPowerButton();
 }
 
+#if FREEINK_DEVICE_X4
 void HalPowerManager::startTimerDeepSleep(HalGPIO& gpio, const uint32_t sleepSeconds, const bool parkSdBus) const {
-#if FREEINK_DEVICE_EEGO_A4 || FREEINK_DEVICE_PICCO
-  Frontlight.setOn(false);
-  gpio.prepareForDeepSleep();
-#endif
 #ifdef ENABLE_SERIAL_LOG
   logSerial.end();
 #endif
@@ -174,12 +293,14 @@ void HalPowerManager::startTimerDeepSleep(HalGPIO& gpio, const uint32_t sleepSec
   freeink::PowerManager::waitForPowerButtonRelease();
 
   // Park an un-gated SPI SD card cleanly into standby after an active SD session.
+  // Pre-load HIGH before releasing the hold so SD_CS never glitches LOW on SD-less wakes.
   const int8_t sdCsPin = BoardConfig::ACTIVE.sd.cs;
   if (BoardConfig::ACTIVE.sd.powerEnable < 0 && sdCsPin >= 0) {
     const auto sdCs = static_cast<gpio_num_t>(sdCsPin);
+    gpio_set_level(sdCs, 1);
+    gpio_set_direction(sdCs, GPIO_MODE_OUTPUT);
     gpio_hold_dis(sdCs);
-    pinMode(sdCsPin, OUTPUT);
-    digitalWrite(sdCsPin, HIGH);
+    gpio_set_level(sdCs, 1);
     if (parkSdBus) {
       SPI.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));
       for (int i = 0; i < 8; ++i) {
@@ -193,20 +314,21 @@ void HalPowerManager::startTimerDeepSleep(HalGPIO& gpio, const uint32_t sleepSec
 #if !SOC_PM_SUPPORT_EXT1_WAKEUP
   if (gpio.deviceIsX4()) {
     // Keep the X4 battery MOSFET latched ON so the ESP32-C3 RTC timer remains powered.
-    gpio_hold_dis(XTEINK_C3_GPIO13);
-    gpio_set_direction(XTEINK_C3_GPIO13, GPIO_MODE_OUTPUT);
-    gpio_set_level(XTEINK_C3_GPIO13, 1);
-    gpio_hold_en(XTEINK_C3_GPIO13);
+    holdPinGlitchFree(static_cast<int8_t>(XTEINK_C3_GPIO13), HIGH);
   }
 #endif
 
   for (const int8_t pin : {BoardConfig::ACTIVE.power.latch0, BoardConfig::ACTIVE.power.latch1}) {
     if (pin < 0 || static_cast<gpio_num_t>(pin) == XTEINK_C3_GPIO13) continue;
-    const auto g = static_cast<gpio_num_t>(pin);
-    gpio_hold_dis(g);
-    pinMode(pin, OUTPUT);
-    digitalWrite(pin, HIGH);
-    gpio_hold_en(g);
+    holdPinGlitchFree(pin, HIGH);
+  }
+
+  // Work around the pinned SDK's PowerManager::holdRailOff() release order on ungated
+  // display rails: pre-load EPD_RST HIGH before releasing its hold so unchanged/soak/failed
+  // wakes (where GPIO_OUT[rst] reset to 0) never pulse EPD_RST LOW and wake the panel.
+  const auto& board = BoardConfig::ACTIVE;
+  if (board.display.powerEnable < 0) {
+    holdPinGlitchFree(board.display.rst, HIGH);
   }
 
   freeink::PowerManager::powerDownRailsForSleep();
@@ -214,6 +336,7 @@ void HalPowerManager::startTimerDeepSleep(HalGPIO& gpio, const uint32_t sleepSec
   esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(sleepSeconds) * 1000000ULL);
   freeink::PowerManager::deepSleep();
 }
+#endif  // FREEINK_DEVICE_X4
 
 #if FREEINK_DEVICE_PICCO
 // ponytail: 30 s poll; the SGM41562 status is I2C-only, so USB unplug and

@@ -35,6 +35,32 @@ class HalPowerManager {
 
   void begin();
 
+#if FREEINK_DEVICE_X4
+  // Pre-load power-latch output registers HIGH before BoardConfig::holdPowerRails()
+  // releases surviving deep-sleep pad holds, preventing a brief LOW glitch on wake.
+  static void preloadPowerLatch();
+
+  // Light-sleep for up to timeoutUs while busyPin stays at busyLevel, waking early
+  // when busyPin leaves busyLevel or the power button is pressed. Keeps active
+  // power-latch and display pins driven across ESP32-C3 sleep-switching.
+  // Returns true if the caller can skip its fallback busy-wait delay; sets *slept
+  // when esp_light_sleep_start() actually entered and exited with ESP_OK.
+  static bool lightSleepUntilPinInactive(int8_t busyPin, uint8_t busyLevel, uint64_t timeoutUs, bool* slept = nullptr);
+
+  // Scoped CPU clock override for early-boot paths running before HalPowerManager::begin().
+  class TemporaryCpuFreq {
+    uint32_t origMhz = 0;
+    bool changed = false;
+
+   public:
+    explicit TemporaryCpuFreq(uint32_t targetMhz);
+    ~TemporaryCpuFreq();
+
+    TemporaryCpuFreq(const TemporaryCpuFreq&) = delete;
+    TemporaryCpuFreq& operator=(const TemporaryCpuFreq&) = delete;
+  };
+#endif
+
   // Control CPU frequency for power saving
   void setPowerSaving(bool enabled);
 
@@ -45,10 +71,12 @@ class HalPowerManager {
   // through the normal power-button wake path.
   void startDeepSleep(HalGPIO& gpio, bool wakeOnHeldButton = false) const;
 
+#if FREEINK_DEVICE_X4
   // Enter true MCU deep sleep armed with both power-button and RTC timer wakeups.
   // Keeps the X4 battery latch (GPIO13) and un-gated SD_CS held HIGH across sleep.
   // parkSdBus: clock trailing SPI idle bytes after an active SD session (false on SD-less timer wakes).
   void startTimerDeepSleep(HalGPIO& gpio, uint32_t sleepSeconds, bool parkSdBus = false) const;
+#endif
 
 #if FREEINK_DEVICE_PICCO
   // While USB powers the device, light-sleep instead of deep sleep (deep sleep

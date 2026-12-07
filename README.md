@@ -7,7 +7,7 @@
 ## What's different in this fork
 
 - **Sync On Sleep uploads on every sleep.** Each EPUB whose position changed waits in a queue on the SD card. Every sleep with books waiting joins a saved Wi-Fi network and uploads them, replacing the position on the server. Without Wi-Fi, the books wait for a later sleep. See [Syncing While Reading](./USER_GUIDE.md#syncing-while-reading) in the user guide.
-- **TRMNL cover polling (X4, prototype).** When `/.crosspoint/trmnl.json` is enabled, the X4 wakes on a timer while asleep, fetches one image over HTTPS, refreshes the screen only when the image changed, and goes back to sleep. See [TRMNL X4 prototype](./docs/trmnl-x4-prototype.md).
+- **TRMNL cover polling (X4, prototype).** When `/.crosspoint/trmnl.json` is enabled, the X4 wakes on a timer while asleep, polls a TRMNL-compatible server (`/api/setup`, `/api/display`, optional `/api/log`) over HTTP or HTTPS, fetches and refreshes the 1-bit BMP cover only when `filename` changes, and goes back to sleep. See [TRMNL X4 prototype](./docs/trmnl-x4-prototype.md).
 
 Everything else is upstream CrossPoint. For features and supported devices, see the [upstream README](https://github.com/crosspoint-reader/crosspoint-reader#readme).
 
